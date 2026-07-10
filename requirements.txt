@@ -1,0 +1,7 @@
+anthropic
+langchain-classic
+langchain-core
+langchain-openai
+pydantic
+python-dotenv
+requests

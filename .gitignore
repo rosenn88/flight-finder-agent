@@ -1,0 +1,23 @@
+# Secrets — never commit
+.env
+*.pem
+*.key
+
+# Endpoint lifecycle state (written at runtime by nebius_endpoint_manager.py)
+.endpoint_last_call
+.endpoint_watchdog_alive
+.endpoint_watchdog.log
+fake_cli_calls.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# IDE / tooling
+.idea/
+.jbeval/
+.claude/settings.local.json
+
+# Session transcripts / scratch
+flight_bot_search.txt
