@@ -71,11 +71,24 @@ PRESET="${NEBIUS_PRESET:-1gpu-8vcpu-32gb}"
 EXTRA_ARGS=()
 $AUTH && EXTRA_ARGS+=(--auth token)
 
+# Keep the model loaded in VRAM for the endpoint's whole life — the idle
+# watchdog stops the machine anyway, and re-loading a large model from disk
+# after Ollama's default 5-minute unload is slow.
+EXTRA_ARGS+=(--env "OLLAMA_KEEP_ALIVE=-1")
+
 # Plain ollama image: pull the model at startup. Custom image: everything
 # (model, entrypoint, watchdog) is already inside.
 if [ -z "${NEBIUS_IMAGE:-}" ]; then
   EXTRA_ARGS+=(--container-command
     "/bin/sh -c 'ollama serve & sleep 5; ollama pull ${MODEL}; wait'")
+elif [ -n "${NEBIUS_EXTRA_MODEL:-}" ]; then
+  # Run a LARGER/different model than the one baked into the custom image,
+  # WITHOUT rebuilding it: pull it in the background at every start (the
+  # endpoint's disk is ephemeral, so this repeats after each idle-stop).
+  # The watchdog and baked model keep working via the normal entrypoint.
+  EXTRA_ARGS+=(--container-command
+    "/bin/sh -c '(sleep 10; ollama pull ${NEBIUS_EXTRA_MODEL}) & exec /opt/llm/entrypoint.sh'")
+  echo "==> Extra model ${NEBIUS_EXTRA_MODEL} will be pulled at every endpoint start."
 fi
 
 # In-cloud idle watchdog (only meaningful with the custom image).

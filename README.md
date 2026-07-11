@@ -53,7 +53,8 @@ Type a request at the prompt; `quit`, `exit`, or an empty line leaves.
 
 ## The Nebius Serverless AI endpoint
 
-The recommended edition hosts the LLM (Ollama serving `llama3.2:3b`) as a
+The recommended edition hosts the LLM (Ollama serving `qwen2.5:32b`, pulled
+at start, plus `llama3.2:3b` baked into the image) as a
 **Nebius Serverless AI endpoint**: Nebius runs the container, exposes it on a
 managed HTTPS URL, and bills **only while the endpoint is running**. Callers
 need no Nebius account and no API key — at most the endpoint's bearer token.
@@ -61,8 +62,9 @@ need no Nebius account and no API key — at most the endpoint's bearer token.
 Cost control is fully automatic:
 
 - **Auto-stop (in the cloud):** a watchdog baked into the container image
-  (`endpoint_image/cloud_watchdog.sh`) stops the endpoint after **15 minutes
-  without LLM calls**. Only real inference routes (`/api/chat`,
+  (`endpoint_image/cloud_watchdog.sh`) stops the endpoint after a configurable
+  idle window without LLM calls (`NEBIUS_IDLE_MINUTES` at deploy time,
+  default 15 — this deployment uses **8 minutes**). Only real inference routes (`/api/chat`,
   `/api/generate`, `/api/embed`) count as activity — health checks and
   `/api/tags` probes don't keep it alive. It runs *inside* the endpoint, so
   the shutdown happens even when no client machine is online.
@@ -148,7 +150,12 @@ NEBIUS_REGISTRY=cr.eu-north1.nebius.cloud/<registry-id> \
   bash endpoint_image/build_and_push.sh
 
 # 2. Create the endpoint (--auth enables the bearer token; omit for keyless):
+#    NEBIUS_EXTRA_MODEL runs a larger model than the baked-in one without
+#    rebuilding the image — it's pulled at every endpoint start (set
+#    NEBIUS_LLM_MODEL to it in .env so the client uses it).
 NEBIUS_SUBNET_ID=vpcsubnet-... \
+NEBIUS_EXTRA_MODEL=qwen2.5:32b \
+NEBIUS_IDLE_MINUTES=8 \
 NEBIUS_IMAGE=cr.eu-north1.nebius.cloud/<registry-id>/flight-finder-llm:llama3.2-3b \
 NEBIUS_SA_ID=serviceaccount-... \
 NEBIUS_SA_PUBLIC_KEY_ID=publickey-... \

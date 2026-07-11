@@ -130,37 +130,60 @@ def refresh_from_cloud() -> bool:
     return changed
 
 
-def ensure_running(max_wait: float = 600) -> bool:
-    """Starts the endpoint if it's down; returns True once it answers.
+def _model_ready() -> bool:
+    """True when the model the client wants is present on the endpoint.
 
-    Starting a stopped endpoint reallocates its VM and re-pulls the model,
-    so the first wake-up can take several minutes.
+    Models pulled at runtime (NEBIUS_EXTRA_MODEL at deploy time) keep
+    downloading for a few minutes after every cold start — calling them
+    earlier would just fail. Without a configured model this is a no-op.
+    """
+    model = (os.environ.get("NEBIUS_LLM_MODEL")
+             or os.environ.get("OLLAMA_MODEL") or "").strip()
+    if not model:
+        return True
+    try:
+        resp = requests.get(f"{ENDPOINT_URL}/api/tags",
+                            headers=_auth_headers(), timeout=4)
+        names = {m.get("name", "") for m in resp.json().get("models", [])} \
+            if resp.ok else set()
+    except (requests.RequestException, ValueError):
+        return False
+    return model in names or f"{model}:latest" in names
+
+
+def ensure_running(max_wait: float = 900) -> bool:
+    """Returns True once the endpoint answers AND has the wanted model.
+
+    Starts the endpoint when it's down. A cold start reallocates the VM
+    and re-downloads any runtime-pulled model, so allow several minutes.
     """
     if is_reachable():
-        return True
-    if not ENDPOINT_ID:
+        if _model_ready():
+            return True
+        print("⏳ Endpoint is up but the model is still downloading "
+              "(happens after every cold start) — waiting...", flush=True)
+    elif not ENDPOINT_ID:
         return False  # nothing we can do; the caller sees a connection error
-
     # Maybe it IS running and only our URL/token are stale.
-    if refresh_from_cloud() and is_reachable():
+    elif refresh_from_cloud() and is_reachable() and _model_ready():
         print(f"⏻ Endpoint URL had changed — now using {ENDPOINT_URL}",
               flush=True)
         return True
-
-    print(f"⏻ Endpoint is off — starting {ENDPOINT_ID} "
-          "(the first response can take a few minutes)...", flush=True)
-    result = _run_cli("ai", "endpoint", "start", "--id", ENDPOINT_ID)
-    if result.returncode == 127:  # the CLI itself is missing
-        sys.stderr.write(result.stderr)
-        return False
-    if result.returncode != 0:
-        # 'already starting/started' is fine — the polling below decides.
-        sys.stderr.write(result.stderr or "")
+    elif not is_reachable():
+        print(f"⏻ Endpoint is off — starting {ENDPOINT_ID} "
+              "(the first response can take a few minutes)...", flush=True)
+        result = _run_cli("ai", "endpoint", "start", "--id", ENDPOINT_ID)
+        if result.returncode == 127:  # the CLI itself is missing
+            sys.stderr.write(result.stderr)
+            return False
+        if result.returncode != 0:
+            # 'already starting/started' is fine — the polling below decides.
+            sys.stderr.write(result.stderr or "")
 
     deadline = time.time() + max_wait
     while time.time() < deadline:
         refresh_from_cloud()  # a restart can mint a fresh tunnel URL
-        if is_reachable():
+        if is_reachable() and _model_ready():
             print("\n⏻ Endpoint is up.", flush=True)
             return True
         print(".", end="", flush=True)
