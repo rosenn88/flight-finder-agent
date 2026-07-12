@@ -241,6 +241,27 @@ def fetch_market_offer(origin: str, destination: str, departure_date: Optional[s
         return None
 
 
+def collect_market_offers(origin_code: str, destination_code: str,
+                          departure_date: Optional[str],
+                          return_date: Optional[str]) -> list:
+    """Cheapest real offer per market, sorted by price ascending.
+
+    Empty list when TRAVELPAYOUTS_TOKEN is unset or no market has cached
+    fares. Each item is {'loc': <locale dict>, 'price_usd', 'departure_at',
+    'return_at'}.
+    """
+    if not os.environ.get("TRAVELPAYOUTS_TOKEN"):
+        return []
+    results = []
+    for loc in locales:
+        offer = fetch_market_offer(origin_code, destination_code,
+                                   departure_date, return_date, loc["market"])
+        if offer is not None:
+            results.append({"loc": loc, **offer})
+    results.sort(key=lambda r: r["price_usd"])
+    return results
+
+
 # ----------------------------------------------------------------------
 # 6. The flight-finder tool
 # ----------------------------------------------------------------------
@@ -295,16 +316,10 @@ def flight_finder_tool(origin: str, destination: str, budget: float = 0,
 
     # --- query each market for a REAL fare (skip markets with no data) ---
     token_set = bool(os.environ.get("TRAVELPAYOUTS_TOKEN"))
-    results = []
-    if token_set:
-        for loc in locales:
-            offer = fetch_market_offer(origin_loc["code"], dest_loc["code"],
-                                       departure_date, return_date, loc["market"])
-            if offer is not None:
-                results.append({"loc": loc, **offer})
+    results = collect_market_offers(origin_loc["code"], dest_loc["code"],
+                                    departure_date, return_date)
 
     if results:
-        results.sort(key=lambda r: r["price_usd"])
         best = results[0]
         best_dep = best["departure_at"] or departure_date or ""
         lines.append("_Pricing source: Live cached fares via Travelpayouts (USD, lowest available)_\n")

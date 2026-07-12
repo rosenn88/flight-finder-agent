@@ -30,6 +30,7 @@ change **where the LLM runs**:
 | Entry point | LLM | Needs an API key? |
 |---|---|---|
 | `flight_finder_serverless.py` | **Nebius Serverless AI endpoint** (recommended — see below) | No key; optional endpoint token |
+| `flight_finder_service.py` | none for structured input; the serverless endpoint for free text (**non-interactive** — JSON in, JSON out, for orchestrators) | Same as serverless |
 | `flight_finder_local.py` | Ollama on your own machine | No |
 | `flight_finder_nebius.py` | Ollama on a Nebius Console VM, reached over an auto-managed SSH tunnel | No |
 | `flight_finder_claude.py` | Claude via the Anthropic SDK tool runner | `ANTHROPIC_API_KEY` or `ant auth login` |
@@ -48,6 +49,39 @@ Python 3.12 was used for development. `.env.example` documents every
 variable; `.env` itself is git-ignored and must never be committed.
 
 Type a request at the prompt; `quit`, `exit`, or an empty line leaves.
+
+## Calling the agent from another agent or orchestrator
+
+`flight_finder_service.py` is the machine-facing entry point: **one JSON
+request in (argv, `--file`, or stdin), one JSON result out on stdout**, exit
+code 0/1, all progress noise on stderr — ideal for subprocess calls from an
+orchestrator.
+
+```bash
+python flight_finder_service.py --pretty \
+  '{"origin":"TLV","destination":"NYC","budget":900,"departure_date":"2026-09-10","return_date":"2026-09-24"}'
+
+echo '{"request":"Tel Aviv to London on 2026-09-10, budget $300"}' \
+  | python flight_finder_service.py
+```
+
+Request fields: `origin`, `destination` (city names or IATA codes),
+optional `budget` (USD), `departure_date` / `return_date` (YYYY-MM-DD), or a
+free-text `request` instead. **Structured input never touches the LLM** —
+the search is deterministic and the Nebius endpoint is not started, so it
+costs no GPU time. Only a free-text `request` goes through the LLM (with
+auto-start); explicitly passed fields always win over what the LLM
+extracted.
+
+The result carries `query` (resolved IATA codes), `offers` (real cached
+fares in USD, cheapest first, with booking links per market), `best_offer`,
+`within_budget_count`, a one-line `summary`, and `llm_used`. On failure:
+`{"ok": false, "error": "..."}` with exit code 1. When no live pricing is
+available the offers are empty and `verify_links` carries manual-check URLs
+— the agent never invents a price.
+
+Python callers can skip the subprocess and
+`from flight_finder_service import run; run({...})`.
 
 ---
 
@@ -174,6 +208,7 @@ web-console steps and how to run without the custom image or the watchdog.
 ```
 flight_finder_local.py        shared agent logic + local-Ollama entry point
 flight_finder_serverless.py   Nebius Serverless AI edition (recommended)
+flight_finder_service.py      non-interactive JSON-in/JSON-out edition (for orchestrators)
 nebius_endpoint_manager.py    endpoint lifecycle: auto-start, idle watchdog, URL refresh
 nebius_serverless_deploy.sh   creates the serverless endpoint
 endpoint_image/               Docker image: Ollama + model + in-cloud watchdog
