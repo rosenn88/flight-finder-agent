@@ -29,6 +29,11 @@ real cached fares in USD, cheapest first, each with booking links. When no
 live pricing is available, "offers" is empty and "verify_links" carries
 manual-check URLs instead.
 
+Both directions are validated with Pydantic: the request against
+FlightRequest (unknown fields are rejected, so a typo'd field name fails
+loudly instead of being silently ignored) and every response against
+FlightResult before it is printed — the models ARE the service's contract.
+
 Examples:
     python flight_finder_service.py '{"origin":"TLV","destination":"NYC","budget":900}'
     echo '{"request":"Tel Aviv to London on 2026-09-10, budget $300"}' \
@@ -44,6 +49,9 @@ from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
+from pydantic import (BaseModel, ConfigDict, Field, ValidationError,
+                      field_validator, model_validator)
+from typing import Literal, Optional
 
 # stdout must stay pure JSON: the reused modules print progress (endpoint
 # start dots, banners), so point everything they print at stderr and keep a
@@ -80,32 +88,133 @@ class BadRequest(ValueError):
     """Caller error — reported as {"ok": false, "error": ...}, exit code 1."""
 
 
-def _clean_date(value, field: str):
-    if value is None:
-        return None
-    value = str(value).strip()
-    if value.lower() in _PLACEHOLDERS:
-        return None
-    if not _DATE_RE.match(value):
-        raise BadRequest(f"{field} must be YYYY-MM-DD, got {value!r}")
-    return value
+# ----------------------------------------------------------------------
+# The service contract: Pydantic models for the input and the output
+# ----------------------------------------------------------------------
+class FlightRequest(BaseModel):
+    """What callers may send. extra='forbid' makes a typo'd field name
+    (e.g. 'depart_date') a loud error instead of a silently ignored one."""
+    model_config = ConfigDict(extra="forbid")
+
+    origin: str = ""                       # city name or 3-letter IATA code
+    destination: str = ""
+    budget: Optional[float] = None         # USD; <= 0 counts as "no budget"
+    departure_date: Optional[str] = None   # YYYY-MM-DD
+    return_date: Optional[str] = None      # YYYY-MM-DD -> round trip
+    request: str = ""                      # free text; extracted by the LLM
+
+    @field_validator("origin", "destination", "request", mode="before")
+    @classmethod
+    def _text(cls, value):
+        return "" if value is None else str(value).strip()
+
+    @field_validator("departure_date", "return_date", mode="before")
+    @classmethod
+    def _date(cls, value):
+        if value is None:
+            return None
+        value = str(value).strip()
+        if value.lower() in _PLACEHOLDERS:
+            return None
+        if not _DATE_RE.match(value):
+            raise ValueError(f"must be YYYY-MM-DD, got {value!r}")
+        return value
+
+    @field_validator("budget", mode="before")
+    @classmethod
+    def _budget(cls, value):
+        if value is None or (isinstance(value, str)
+                             and value.strip().lower() in _PLACEHOLDERS):
+            return None
+        try:
+            budget = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"must be a number in USD, got {value!r}")
+        return budget if budget > 0 else None
+
+    @model_validator(mode="after")
+    def _usable(self):
+        if not ((self.origin and self.destination) or self.request):
+            raise ValueError("provide 'origin' and 'destination', or a "
+                             "free-text 'request'")
+        if (self.departure_date and self.return_date
+                and self.return_date < self.departure_date):
+            raise ValueError("return_date is before departure_date")
+        return self
+
+
+class ResolvedPlace(BaseModel):
+    input: str                             # what the caller wrote
+    code: str = Field(pattern=r"^[A-Z]{3}$")
+    name: str
+
+
+class BookingLinks(BaseModel):
+    google_flights: Optional[str] = None
+    skyscanner: str
+
+
+class Offer(BaseModel):
+    price_usd: float = Field(ge=0)
+    country: str
+    market: str
+    departure_at: Optional[str]
+    return_at: Optional[str]
+    within_budget: Optional[bool]          # None when no budget was given
+    links: BookingLinks
+
+
+class ResultQuery(BaseModel):
+    origin: ResolvedPlace
+    destination: ResolvedPlace
+    departure_date: Optional[str]
+    return_date: Optional[str]
+    trip_type: Literal["one_way", "round_trip"]
+    budget_usd: Optional[float]
+
+
+class VerifyLink(BookingLinks):
+    country: str
+
+
+class FlightResult(BaseModel):
+    """What the service prints on success — validated before every reply,
+    so a malformed result is an internal error, never silent bad output."""
+    ok: Literal[True] = True
+    query: ResultQuery
+    pricing_source: Optional[Literal["travelpayouts_cached_fares"]]
+    offers: list[Offer]
+    best_offer: Optional[Offer]
+    within_budget_count: Optional[int]     # None when no budget was given
+    pricing_unavailable_reason: Optional[str] = None
+    verify_links: Optional[list[VerifyLink]] = None
+    summary: str
+    llm_used: bool
+
+
+def _validation_message(exc: ValidationError) -> str:
+    parts = []
+    for err in exc.errors():
+        loc = ".".join(str(p) for p in err["loc"])
+        msg = err["msg"].removeprefix("Value error, ")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts)
 
 
 def _lenient_date(value):
     """For LLM-extracted dates: junk becomes None instead of an error."""
-    try:
-        return _clean_date(value, "")
-    except BadRequest:
-        return None
-
-
-def _clean_budget(value):
     if value is None:
         return None
+    value = str(value).strip()
+    return value if _DATE_RE.match(value) else None
+
+
+def _lenient_budget(value):
+    """For LLM-extracted budgets: junk becomes None instead of an error."""
     try:
         budget = float(value)
     except (TypeError, ValueError):
-        raise BadRequest(f"budget must be a number, got {value!r}")
+        return None
     return budget if budget > 0 else None
 
 
@@ -147,7 +256,7 @@ def _llm_extract(text: str) -> dict:
         "origin": str(args.get("origin") or "").strip(),
         "destination": str(args.get("destination") or "").strip(),
         "budget": parsed["budget"] if parsed["budget"] is not None
-                  else args.get("budget"),
+                  else _lenient_budget(args.get("budget")),
         "departure_date": parsed["departure_date"]
                           or _lenient_date(args.get("departure_date")),
         "return_date": (parsed["return_date"]
@@ -248,27 +357,28 @@ def search(origin: str, destination: str, budget,
 
 
 def run(req: dict) -> dict:
-    """The whole service as a callable: request dict in, result dict out."""
+    """The whole service as a callable: request dict in, result dict out.
+    Validates the request against FlightRequest and the reply against
+    FlightResult; an invalid request raises BadRequest."""
     if not isinstance(req, dict):
         raise BadRequest("the request must be a JSON object")
-    origin = str(req.get("origin") or "").strip()
-    destination = str(req.get("destination") or "").strip()
-    free_text = str(req.get("request") or "").strip()
-    budget = _clean_budget(req.get("budget"))
-    departure_date = _clean_date(req.get("departure_date"), "departure_date")
-    return_date = _clean_date(req.get("return_date"), "return_date")
+    try:
+        request = FlightRequest.model_validate(req)
+    except ValidationError as exc:
+        raise BadRequest(f"invalid request — {_validation_message(exc)}")
+
+    origin, destination = request.origin, request.destination
+    budget = request.budget
+    departure_date, return_date = request.departure_date, request.return_date
 
     llm_used = False
     if not (origin and destination):
-        if not free_text:
-            raise BadRequest("provide 'origin' and 'destination', or a "
-                             "free-text 'request'")
-        extracted = _llm_extract(free_text)
+        extracted = _llm_extract(request.request)
         llm_used = True
         origin = origin or extracted["origin"]
         destination = destination or extracted["destination"]
         if budget is None:
-            budget = _clean_budget(extracted["budget"])
+            budget = extracted["budget"]
         departure_date = departure_date or extracted["departure_date"]
         return_date = return_date or extracted["return_date"]
         if not (origin and destination):
@@ -277,7 +387,7 @@ def run(req: dict) -> dict:
 
     result = search(origin, destination, budget, departure_date, return_date)
     result["llm_used"] = llm_used
-    return result
+    return FlightResult.model_validate(result).model_dump()
 
 
 def main(argv=None) -> int:
@@ -305,6 +415,9 @@ def main(argv=None) -> int:
         result = run(req)
     except BadRequest as exc:
         result = {"ok": False, "error": str(exc)}
+    except ValidationError as exc:  # our own reply is malformed — a bug here
+        result = {"ok": False, "error": "internal error — the result failed "
+                                        f"output validation: {_validation_message(exc)}"}
     except requests.RequestException as exc:
         result = {"ok": False, "error": f"LLM/endpoint request failed: {exc}"}
     except OSError as exc:  # unreadable --file etc.

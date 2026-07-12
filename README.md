@@ -80,6 +80,11 @@ fares in USD, cheapest first, with booking links per market), `best_offer`,
 available the offers are empty and `verify_links` carries manual-check URLs
 — the agent never invents a price.
 
+Both directions are validated with Pydantic — the `FlightRequest` /
+`FlightResult` models in `flight_finder_service.py` are the service's
+contract. Unknown request fields are rejected, so a typo'd field name fails
+loudly instead of being silently ignored.
+
 Python callers can skip the subprocess and
 `from flight_finder_service import run; run({...})`.
 
