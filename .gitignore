@@ -21,3 +21,8 @@ __pycache__/
 
 # Session transcripts / scratch
 flight_bot_search.txt
+
+# Packaging / test tooling
+*.egg-info/
+dist/
+.pytest_cache/

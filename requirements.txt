@@ -1,7 +1,7 @@
-anthropic
-langchain-classic
-langchain-core
-langchain-openai
-pydantic
-python-dotenv
-requests
+# Convenience for a full dev setup. The packaged agent itself needs only
+#     pip install -e .
+# (runtime deps are declared in pyproject.toml); [editions] adds the extra
+# libraries used by the alternative interactive editions at the repo root
+# (Claude / Nebius AI Studio / LangChain).
+-e .[editions]
+pytest

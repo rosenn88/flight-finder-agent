@@ -17,8 +17,8 @@ gracefully — calls go straight through and nothing is started or stopped.
 Limitation: the watchdog runs on THIS machine. If it's off or asleep when
 the idle window elapses, the endpoint stays up until the next client run.
 
-Run `python nebius_endpoint_manager.py --watchdog` to start the watchdog
-manually (the client normally does this for you).
+Run `python -m flight_finder.endpoint_manager --watchdog` to start the
+watchdog manually (the client normally does this for you).
 """
 
 import json
@@ -32,14 +32,11 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-# Emoji-safe output on cp1252 consoles / redirected log files.
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except (AttributeError, ValueError):
-    pass
+# Walks up from this file, so both an editable install (repo .env) and a
+# plain env-var deployment (no .env anywhere) behave sensibly.
+load_dotenv()
 
 _DIR = Path(__file__).resolve().parent
-load_dotenv(_DIR / ".env")
 
 ENDPOINT_URL = os.environ.get("NEBIUS_ENDPOINT_URL", "").strip().rstrip("/")
 ENDPOINT_ID = os.environ.get("NEBIUS_ENDPOINT_ID", "").strip()
@@ -55,7 +52,11 @@ _LOG = _DIR / ".endpoint_watchdog.log"
 
 def record_call() -> None:
     """Marks 'the LLM was used just now' for the idle watchdog."""
-    _LAST_CALL.write_text(str(time.time()))
+    try:
+        _LAST_CALL.write_text(str(time.time()))
+    except OSError:
+        pass  # read-only filesystem (e.g. a cloud function) — the in-cloud
+        #       watchdog still handles idle stops on its own
 
 
 def _last_call() -> float:
@@ -101,7 +102,7 @@ def refresh_from_cloud() -> bool:
     The tunnel hostname and token change when the endpoint is recreated, so
     a stale .env would otherwise make a running endpoint look stopped.
     Returns True if anything was updated (also mirrored into os.environ so
-    flight_finder_local's call-time token lookup picks it up).
+    flight_finder.core's call-time token lookup picks it up).
     """
     global ENDPOINT_URL
     if not ENDPOINT_ID:
@@ -221,9 +222,12 @@ def spawn_watchdog() -> None:
                                    | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
-    with open(_LOG, "a") as log:
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watchdog"],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
+    try:
+        with open(_LOG, "a") as log:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watchdog"],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, **kwargs)
+    except OSError:
+        pass  # read-only filesystem — rely on the in-cloud watchdog
 
 
 def _say(msg: str) -> None:

@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 # Emoji-safe stdout on consoles whose default encoding isn't UTF-8.
 try:
@@ -101,12 +102,13 @@ def main() -> None:
 
     print(f"🌐 LLM server: {llm_url} (Nebius VM, model {MODEL}, no API key)")
 
-    # flight_finder_local reads these at import time, so set them first.
-    os.environ["OLLAMA_HOST_URL"] = llm_url
-    os.environ["OLLAMA_MODEL"] = MODEL
-    import flight_finder_local
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+    from flight_finder import core as base
 
-    flight_finder_local.main()
+    # Point the shared agent logic at the VM instead of local Ollama.
+    base.OLLAMA_HOST = llm_url
+    base.OLLAMA_MODEL = MODEL
+    base.main()
 
 
 if __name__ == "__main__":

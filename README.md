@@ -39,54 +39,88 @@ change **where the LLM runs**:
 
 ## Quick start
 
+The agent is an installable package (`src/flight_finder/`, see
+`pyproject.toml`):
+
 ```bash
-pip install -r requirements.txt
-cp .env.example .env        # then fill in what your chosen edition needs
-python flight_finder_serverless.py
+pip install -e .            # the agent + its runtime deps
+cp .env.example .env        # optional: fill in what your chosen edition needs
+python flight_finder_serverless.py      # interactive chat (or: flight-finder-chat)
+flight-finder '{"origin":"TLV","destination":"NYC","budget":900}'   # machine-facing
 ```
 
-Python 3.12 was used for development. `.env.example` documents every
+With **no configuration at all** everything still works, fully offline:
+pricing falls back to a deterministic simulated engine and free-text parsing
+to a regex heuristic — no keys, no network, no LLM. Responses always say
+which mode produced them (`"pricing_source": "simulated"` vs
+`"travelpayouts_cached_fares"`).
+
+Python ≥3.10 (3.12 used for development). `.env.example` documents every
 variable; `.env` itself is git-ignored and must never be committed.
 
 Type a request at the prompt; `quit`, `exit`, or an empty line leaves.
 
 ## Calling the agent from another agent or orchestrator
 
-`flight_finder_service.py` is the machine-facing entry point: **one JSON
-request in (argv, `--file`, or stdin), one JSON result out on stdout**, exit
-code 0/1, all progress noise on stderr — ideal for subprocess calls from an
-orchestrator.
+The machine-facing entry point is **one synchronous callable** — a dict in,
+a dict out, no HTTP server, no prompts:
 
-```bash
-python flight_finder_service.py --pretty \
-  '{"origin":"TLV","destination":"NYC","budget":900,"departure_date":"2026-09-10","return_date":"2026-09-24"}'
+```python
+from flight_finder import run, Settings, FlightRequest, FlightResult
 
-echo '{"request":"Tel Aviv to London on 2026-09-10, budget $300"}' \
-  | python flight_finder_service.py
+result = run({"origin": "TLV", "destination": "NYC", "budget": 900})
+result = run({"request": "from Tel Aviv to London, budget $300"})
+result = run({...}, Settings(pricing_backend="mock"))   # explicit injection
 ```
 
-Request fields: `origin`, `destination` (city names or IATA codes),
-optional `budget` (USD), `departure_date` / `return_date` (YYYY-MM-DD), or a
-free-text `request` instead. **Structured input never touches the LLM** —
-the search is deterministic and the Nebius endpoint is not started, so it
-costs no GPU time. Only a free-text `request` goes through the LLM (with
-auto-start); explicitly passed fields always win over what the LLM
-extracted.
+The same service is available as a CLI for subprocess callers — JSON on
+stdout, progress on stderr, exit code 0/1:
 
-The result carries `query` (resolved IATA codes), `offers` (real cached
-fares in USD, cheapest first, with booking links per market), `best_offer`,
-`within_budget_count`, a one-line `summary`, and `llm_used`. On failure:
-`{"ok": false, "error": "..."}` with exit code 1. When no live pricing is
-available the offers are empty and `verify_links` carries manual-check URLs
-— the agent never invents a price.
+```bash
+flight-finder --pretty \
+  '{"origin":"TLV","destination":"NYC","budget":900,"departure_date":"2026-09-10","return_date":"2026-09-24"}'
+echo '{"request":"from Tel Aviv to London on 2026-09-10, budget $300"}' | flight-finder
+```
 
-Both directions are validated with Pydantic — the `FlightRequest` /
-`FlightResult` models in `flight_finder_service.py` are the service's
-contract. Unknown request fields are rejected, so a typo'd field name fails
-loudly instead of being silently ignored.
+### The contract (versioned — fields are never silently renamed)
 
-Python callers can skip the subprocess and
-`from flight_finder_service import run; run({...})`.
+**Request** (`flight_finder.FlightRequest`): `origin`, `destination` (city
+names or IATA codes), optional `budget` (USD), `departure_date` /
+`return_date` (`YYYY-MM-DD`), or a free-text `request` instead of the
+fields. Unknown fields are rejected (`extra="forbid"`), so a typo'd field
+name fails loudly instead of being silently ignored.
+
+**Response** (`flight_finder.FlightResult`): `ok`, `query` (resolved IATA
+codes + trip type), `offers` (USD, cheapest first, booking links per
+market), `best_offer`, `within_budget_count`, `pricing_source`
+(`"travelpayouts_cached_fares"` | `"simulated"` | `null`), a one-line
+`summary`, and `llm_used`. When pricing is unavailable, `offers` is empty
+and `verify_links` carries manual-check URLs — a price is never invented
+silently. Errors: `BadRequest` is raised from `run()` (the CLI prints
+`{"ok": false, "error": "..."}` and exits 1).
+
+Both directions are validated with Pydantic v2 — the exported models ARE
+the contract; construct `FlightRequest` on the caller's side to validate
+before calling.
+
+### Configuration is injected, never hardcoded
+
+All config comes from env vars or a `flight_finder.Settings` object passed
+to `run()` (see `src/flight_finder/config.py`): `TRAVELPAYOUTS_TOKEN`,
+`NEBIUS_ENDPOINT_URL` / `_TOKEN` / `_ID`, `PRICING_BACKEND`
+(`auto`/`travelpayouts`/`mock`/`none`) and `LLM_BACKEND`
+(`auto`/`endpoint`/`ollama`/`heuristic`). `auto` uses whatever credentials
+exist and degrades to the offline mode otherwise. **Structured input never
+touches any LLM** — the Nebius endpoint is not started, so it costs no GPU
+time; only a free-text `request` uses the configured extractor, and
+explicitly passed fields always win over what it extracted.
+
+### Tests
+
+`pytest -m "not e2e"` runs the offline suite — no secrets, no network
+(this is the submodule-bump gate). `pytest -m e2e` adds the live
+Travelpayouts/autocomplete tests (skipped automatically when no token is
+set).
 
 ---
 
@@ -158,11 +192,11 @@ nebius ai endpoint start --id "$ID"     # then poll /api/tags until it answers
 ```
 
 **3. Or reuse the lifecycle manager.** Python agents can skip all of the
-above and import `nebius_endpoint_manager.py`, which handles everything —
-including re-reading a changed URL/token from the cloud:
+above and import `flight_finder.endpoint_manager`, which handles everything
+— including re-reading a changed URL/token from the cloud:
 
 ```python
-import nebius_endpoint_manager as manager   # reads .env
+from flight_finder import endpoint_manager as manager   # reads .env
 
 manager.ensure_running()      # starts the endpoint if needed, waits until up
 manager.record_call()         # call after each LLM request (idle bookkeeping)
@@ -211,20 +245,27 @@ web-console steps and how to run without the custom image or the watchdog.
 ## Repository layout
 
 ```
-flight_finder_local.py        shared agent logic + local-Ollama entry point
-flight_finder_serverless.py   Nebius Serverless AI edition (recommended)
-flight_finder_service.py      non-interactive JSON-in/JSON-out edition (for orchestrators)
-nebius_endpoint_manager.py    endpoint lifecycle: auto-start, idle watchdog, URL refresh
+pyproject.toml                packaging: name, deps, console scripts
+src/flight_finder/            THE installable package
+  __init__.py                 public surface: run(), FlightRequest/FlightResult, Settings
+  service.py                  the entry point: validated dict in -> validated dict out
+  core.py                     shared agent logic (resolution, pricing, tool loop, local REPL)
+  config.py                   Settings — every tunable, injectable, all-optional
+  mock_provider.py            offline simulated pricing (the keyless default)
+  serverless.py               Nebius Serverless AI interactive edition
+  endpoint_manager.py         endpoint lifecycle: auto-start, idle watchdog, URL refresh
+tests/                        offline suite (pytest -m "not e2e") + live e2e tests
+flight_finder_local.py        ┐
+flight_finder_serverless.py   ├ thin compatibility launchers for the package
+flight_finder_service.py      ┘
 nebius_serverless_deploy.sh   creates the serverless endpoint
 endpoint_image/               Docker image: Ollama + model + in-cloud watchdog
   Dockerfile  entrypoint.sh  cloud_watchdog.sh  build_and_push.sh
 flight_finder_nebius.py       Nebius VM edition (SSH tunnel)
 nebius_vm_setup.sh            one-time Ollama setup for a Nebius VM
-flight_finder_claude.py       Anthropic/Claude edition
-flight_finder_agent.py        Nebius AI Studio edition
-flight_agent_real*.py         earlier iterations (LangChain)
-fake_nebius.py                test doubles: a stand-in Nebius CLI and a
-fake_endpoint_server.py         mock endpoint, for lifecycle tests offline
+flight_finder_claude.py       Anthropic/Claude edition       (pip install -e .[editions])
+flight_finder_agent.py        Nebius AI Studio edition       (pip install -e .[editions])
+flight_agent_real*.py         earlier iterations (LangChain) (pip install -e .[editions])
 .env.example                  documentation for every configuration variable
 ```
 
